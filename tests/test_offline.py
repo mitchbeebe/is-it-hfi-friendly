@@ -996,19 +996,23 @@ def test_label_sections_become_headings():
 
 
 class _Estimates:
-    """Stands in for TypeSafe: every sugar is "likely" (90%)."""
+    """Stands in for TypeSafe: every sugar has probability `p`."""
+
+    def __init__(self, p=0.9):
+        self.p = p
 
     async def system_one(self, state, questions):
         from types import SimpleNamespace
 
-        return SimpleNamespace(nouls={k: SimpleNamespace(noul=0.9) for k in questions})
+        return SimpleNamespace(nouls={k: SimpleNamespace(noul=self.p) for k in questions})
 
 
-def test_product_without_ingredients_is_at_most_caution():
+@pytest.mark.parametrize("p", [0.9, 0.0])
+def test_product_without_ingredients_is_always_caution(p):
     import asyncio
 
-    p = off.Product(code="0123456789012", name="Mystery Bar", brand="Acme")
-    result = asyncio.run(analyze._off_result(_Estimates(), p, None))  # ty: ignore[invalid-argument-type]
+    product = off.Product(code="0123456789012", name="Sourdough Crackers", brand="Acme")
+    result = asyncio.run(analyze._off_result(_Estimates(p), product, None))  # ty: ignore[invalid-argument-type]
     assert result.verdict == "caution"
     assert {i.status for i in result.items} == {"caution"}
 

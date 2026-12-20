@@ -949,6 +949,16 @@ async def _off_result(
             )
     else:
         items = await _estimate(ts, p.name + (f" ({p.brand})" if p.brand else ""), list(SUGAR_ORDER), name_only=True)
+        # A name says little about what's added: "sourdough crackers" can list cane sugar. So "OK" can't rest on it.
+        items.insert(
+            0,
+            Item(
+                name="No ingredient list",
+                status="caution",
+                basis="jev",
+                reason="Judged from the product name alone, which can't rule out added sugars. Check the label.",
+            ),
+        )
         # The other notes are about the ingredient list, which this product doesn't have.
         notes = [
             (
