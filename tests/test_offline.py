@@ -993,3 +993,28 @@ def test_label_sections_become_headings():
     ]
     assert ingredients.parse("Ingredients: water, salt")[0].heading == ""
     assert [i.heading for i in ingredients.parse("CRUST: FLOUR, WATER. FILLING: CHEESE")] == ["CRUST", "", "FILLING"]
+
+
+class _Estimates:
+    """Stands in for TypeSafe: every sugar is "likely" (90%)."""
+
+    async def system_one(self, state, questions):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(nouls={k: SimpleNamespace(noul=0.9) for k in questions})
+
+
+def test_product_without_ingredients_is_at_most_caution():
+    import asyncio
+
+    p = off.Product(code="0123456789012", name="Mystery Bar", brand="Acme")
+    result = asyncio.run(analyze._off_result(_Estimates(), p, None))  # ty: ignore[invalid-argument-type]
+    assert result.verdict == "caution"
+    assert {i.status for i in result.items} == {"caution"}
+
+
+def test_estimates_alongside_measured_data_can_still_say_avoid():
+    import asyncio
+
+    items = asyncio.run(analyze._estimate(_Estimates(), "Apple", ["fructose"]))  # ty: ignore[invalid-argument-type]
+    assert items[0].status == "not_tolerated"

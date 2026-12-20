@@ -430,7 +430,9 @@ async def _pick(
     return chosen, others, is_food, is_brand, measured
 
 
-async def _estimate(ts: AsyncTypeSafeClient, food: str, which: list[Sugar]) -> list[Item]:
+async def _estimate(ts: AsyncTypeSafeClient, food: str, which: list[Sugar], name_only: bool = False) -> list[Item]:
+    """Jev's estimates of sugars nothing measured. `name_only` is for a product known only by its name, with no
+    ingredient list or measured data to go on: a guess from a name can't say Avoid, so "likely" is Caution."""
     if not which:
         return []
     r = await ts.system_one(
@@ -440,7 +442,17 @@ async def _estimate(ts: AsyncTypeSafeClient, food: str, which: list[Sugar]) -> l
     items = []
     for s in which:
         p = r.nouls[s].noul
-        if p >= LIKELY:
+        if p >= LIKELY and name_only:
+            items.append(
+                Item(
+                    name=s.capitalize(),
+                    status="caution",
+                    sugars=[s],
+                    basis="jev",
+                    reason=f"No ingredient list; likely from the product name alone ({p:.0%}). Check the label.",
+                )
+            )
+        elif p >= LIKELY:
             items.append(
                 Item(
                     name=s.capitalize(),
@@ -720,7 +732,7 @@ async def _fdc_result(
 ) -> Result:
     """`portions` are a whole food's household measures, offered when it has no ingredient list."""
     if chosen is None and local is None:
-        items = await _estimate(ts, query, list(SUGAR_ORDER))
+        items = await _estimate(ts, query, list(SUGAR_ORDER), name_only=True)
         if not items:
             # "OK" shouldn't rest on a guess alone.
             items = [
@@ -781,7 +793,8 @@ async def _fdc_result(
             # Sorbitol is mostly added to prepared foods. The whole foods that have it (apples, pears, stone
             # fruits) have far more fructose, so its amount wouldn't change the verdict.
             unmeasured.remove("sorbitol")
-        items += await _estimate(ts, name, unmeasured)
+        # A branded product without its ingredient list is known only by its name.
+        items += await _estimate(ts, name, unmeasured, name_only=not generic)
         items += unidentified_sugars(nutrients, local, measured, items, fdc_id)
         if generic:
             notes.append(
@@ -935,7 +948,7 @@ async def _off_result(
                 "Those were judged by the AI model."
             )
     else:
-        items = await _estimate(ts, p.name + (f" ({p.brand})" if p.brand else ""), list(SUGAR_ORDER))
+        items = await _estimate(ts, p.name + (f" ({p.brand})" if p.brand else ""), list(SUGAR_ORDER), name_only=True)
         # The other notes are about the ingredient list, which this product doesn't have.
         notes = [
             (
