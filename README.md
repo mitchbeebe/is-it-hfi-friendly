@@ -225,6 +225,13 @@ The app runs at https://is-it-hfi-friendly.fly.dev. `fly.toml` runs one small ma
 takes a few hundred ms, and costs the same as stopping), with a 1 GB volume at `/data` for the cache. Rate limits read
 the client address from `Fly-Client-IP` (set by `CLIENT_IP_HEADER`), since `X-Forwarded-For` can be forged.
 
+After that, every merge to `main` deploys itself: `.github/workflows/ci.yml` runs ruff and pytest on each pull request
+and push, then `fly deploy` once they pass on `main`. It needs a deploy token in the repository's secrets:
+
+```sh
+fly tokens create deploy -a is-it-hfi-friendly -x 8760h | gh secret set FLY_API_TOKEN
+```
+
 ## Layout
 
 ```
