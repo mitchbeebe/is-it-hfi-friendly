@@ -567,7 +567,9 @@ def unidentified_sugars(
     explained = all(s in measured for s in ("fructose", "sucrose")) or any(
         i.status == "not_tolerated" and {"fructose", "sucrose"} & set(i.sugars) for i in items
     )
-    if total == 0 or explained:
+    # The label says all of it is added, which added_sugars counts.
+    all_added = local is None and total is not None and total <= nutrients.get("Sugars, added", 0)
+    if total == 0 or explained or all_added:
         return []
     if total is None:
         basis, url = _source(local, fdc_id, True)
@@ -588,6 +590,35 @@ def unidentified_sugars(
             basis=basis,
             reason="Sugar measured, but not which kinds. Some may be fructose or sucrose.",
             url=url,
+        )
+    ]
+
+
+def added_sugars(nutrients: dict[str, float], serving: Serving | None, fdc_id: int | None = None) -> list[Item]:
+    """A label's added sugars, for a product without an ingredient list to name them. They're nearly always
+    table sugar, corn syrup, honey or fruit juice, so they count as fructose in full, the most they can add
+    to the fructose load, and are weighed against the person's limits like any measured sugar.
+
+    Like total sugars, they're rounded to the gram per serving, so "1 g" is weighed as the most it can be,
+    1.5 g, as an ingredient list naming cane sugar is weighed by the most the total sugars allow."""
+    listed = nutrients.get("Sugars, added")
+    if not listed:
+        return []
+    most = listed
+    if serving is not None:
+        most = _under(listed * serving.grams / 100) * 100 / serving.grams
+        if serving.max_sugars is not None:
+            most = min(most, serving.max_sugars * 100 / serving.grams)
+    return [
+        Item(
+            name=f"Added sugars: {listed:g} g per 100 g",
+            status="not_tolerated",
+            sugars=["fructose", "sucrose"],
+            basis="fdc",
+            reason="From the nutrition label. Added sugars are nearly always table sugar, corn syrup, honey or "
+            "fruit juice.",
+            grams=most,
+            url=_source(None, fdc_id, False)[1],
         )
     ]
 
@@ -783,6 +814,7 @@ async def _fdc_result(
             unmeasured.remove("sorbitol")
         items += await _estimate(ts, name, unmeasured)
         items += unidentified_sugars(nutrients, local, measured, items, fdc_id)
+        items += added_sugars(nutrients, serving, fdc_id)
         if generic:
             notes.append(
                 "This is a generic food without an ingredient list. Packaged versions vary, so check the label."
@@ -938,7 +970,8 @@ async def _off_result(
         # Judged like a USDA product without its ingredient list: the label's total sugars count as measured,
         # and the AI estimates the rest. Without a sugar figure, nothing confirms it's OK, so it's Caution at best.
         # Rounded as USDA stores it; Open Food Facts converts from the serving, so it has "6.66666666666667".
-        nutrients = {"Total Sugars": round(p.sugars_100g, 2)} if p.sugars_100g is not None else {}
+        figures = {"Total Sugars": p.sugars_100g, "Sugars, added": p.added_sugars_100g}
+        nutrients = {k: round(v, 2) for k, v in figures.items() if v is not None}
         items, measured = measured_sugars(nutrients, None)
         if serving is not None:
             # The serving line already says what the label's total sugars are under.
@@ -946,6 +979,7 @@ async def _off_result(
         name = p.name + (f" ({p.brand})" if p.brand else "")
         items += await _estimate(ts, name, [s for s in SUGAR_ORDER if s not in measured])
         items += unidentified_sugars(nutrients, None, measured, items)
+        items += added_sugars(nutrients, serving)
         items = [i.model_copy(update={"basis": "off", "url": p.url}) if i.basis == "fdc" else i for i in items]
         # The other notes are about the ingredient list, which this product doesn't have.
         notes = [
