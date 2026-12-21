@@ -34,6 +34,7 @@ class Product:
     serving_size: str | None = None  # as written on the label: "1 portion (28.349 g)", "30 g"
     sugars_100g: float | None = None  # total sugars
     sugars_serving: float | None = None
+    added_sugars_100g: float | None = None
 
     @property
     def url(self) -> str:
@@ -97,6 +98,7 @@ def _product(p: dict[str, Any]) -> Product:
         serving_size=(p.get("serving_size") or "").strip() or None,
         sugars_100g=_number(nutriments.get("sugars_100g")),
         sugars_serving=_number(nutriments.get("sugars_serving")),
+        added_sugars_100g=_number(nutriments.get("added-sugars_100g")),
     )
 
 

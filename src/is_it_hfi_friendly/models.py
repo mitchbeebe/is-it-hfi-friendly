@@ -6,7 +6,7 @@ from . import foods
 from .sugars import Status, Sugar
 
 Verdict = Literal["avoid", "caution", "ok"]
-Basis = Literal["bu_table", "research", "jev", "fdc", "afcd", "ciqual", "label", "settings"]
+Basis = Literal["bu_table", "research", "jev", "fdc", "afcd", "ciqual", "off", "label", "settings"]
 
 
 class Item(BaseModel):

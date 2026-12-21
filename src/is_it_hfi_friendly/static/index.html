@@ -486,6 +486,7 @@ const BASIS_URL = {
   fdc: "https://fdc.nal.usda.gov/",
   afcd: "https://www.foodstandards.gov.au/science-data/food-nutrient-databases/afcd",
   ciqual: "https://ciqual.anses.fr/",
+  off: "https://world.openfoodfacts.org/",
 };
 // What each USDA FoodData Central data type is, in plain words.
 const DATA_TYPE = {
@@ -494,7 +495,7 @@ const DATA_TYPE = {
   "Survey (FNDDS)": "USDA typical recipe",
   Branded: "Manufacturer's label",
 };
-const BASIS = { bu_table: "BU table", research: "Research", jev: "AI judgment", fdc: "USDA", label: "From photo", settings: "Your settings", afcd: "AFCD", ciqual: "ANSES" };
+const BASIS = { bu_table: "BU table", research: "Research", jev: "AI judgment", fdc: "USDA", label: "From photo", settings: "Your settings", afcd: "AFCD", ciqual: "ANSES", off: "Open Food Facts" };
 let lastQuery = "";
 let lastRun = null; // re-runs the last check after Settings change
 let lastCheck = null; // the text check on screen, so picking an amount can re-run it

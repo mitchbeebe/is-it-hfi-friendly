@@ -993,3 +993,106 @@ def test_label_sections_become_headings():
     ]
     assert ingredients.parse("Ingredients: water, salt")[0].heading == ""
     assert [i.heading for i in ingredients.parse("CRUST: FLOUR, WATER. FILLING: CHEESE")] == ["CRUST", "", "FILLING"]
+
+
+class _Estimates:
+    """Stands in for TypeSafe: every sugar it's asked about has probability `p`."""
+
+    def __init__(self, p: float):
+        self.p = p
+
+    async def system_one(self, state, questions):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(nouls={k: SimpleNamespace(noul=self.p) for k in questions})
+
+
+@pytest.mark.parametrize(
+    ("sugars_100g", "p", "verdict"),
+    [
+        # Name only: the AI can say Avoid, but nothing can confirm OK.
+        (None, 0.9, "avoid"),
+        (None, 0.0, "caution"),
+        # The label shows sugar but not which kinds (Kroger sourdough crackers: 1 g a serving, all added).
+        (6.67, 0.9, "avoid"),
+        (6.67, 0.0, "caution"),
+        # 0 g sugars rules out fructose and sucrose; sorbitol, which isn't counted in sugars, is the AI's call.
+        (0.0, 0.0, "ok"),
+        (0.0, 0.9, "avoid"),
+    ],
+)
+def test_off_product_without_ingredients(sugars_100g, p, verdict):
+    import asyncio
+
+    product = off.Product(
+        code="0011110080332",
+        name="Sourdough Crackers Sea Salt",
+        brand="Kroger",
+        countries=["United States"],
+        serving_grams=15,
+        serving_size="5 crackers (15 g)",
+        sugars_100g=sugars_100g,
+    )
+    result = asyncio.run(analyze._off_result(_Estimates(p), product, None))  # ty: ignore[invalid-argument-type]
+    assert result.verdict == verdict
+    assert all(i.basis in ("off", "jev") for i in result.items)
+
+
+def _crackers(sugars_100g: float, added_100g: float | None) -> off.Product:
+    """Kroger Sourdough Crackers Sea Salt on Open Food Facts: no ingredient list, 1 g sugar a serving, all added."""
+    return off.Product(
+        code="0011110080332",
+        name="Sourdough Crackers Sea Salt",
+        brand="Kroger",
+        countries=["United States"],
+        serving_grams=15,
+        serving_size="5 crackers (15 g)",
+        sugars_100g=sugars_100g,
+        sugars_serving=round(sugars_100g * 15 / 100),
+        added_sugars_100g=added_100g,
+    )
+
+
+@pytest.mark.parametrize(
+    ("sugars_100g", "added_100g", "trace_limit", "verdict"),
+    [
+        # 1 g added a serving is under 1.5 g, which can reach the default 1 g limit.
+        (6.67, 6.67, prefs.DEFAULT_LIMIT, "avoid"),
+        (6.67, 6.67, 2.0, "caution"),
+        # Listed as 0 g a serving, so under 0.5 g, the default OK limit.
+        (2.0, 2.0, prefs.DEFAULT_LIMIT, "ok"),
+        # Most of the sugar isn't added, and nothing says which kinds it is.
+        (8.0, 2.0, prefs.DEFAULT_LIMIT, "caution"),
+        # No added sugars figure: sugar of unknown kind, unless the AI judges one likely.
+        (6.67, None, prefs.DEFAULT_LIMIT, "caution"),
+    ],
+)
+def test_off_added_sugars_weighed_against_limits(sugars_100g, added_100g, trace_limit, verdict):
+    import asyncio
+
+    product = _crackers(sugars_100g, added_100g)
+    result = asyncio.run(analyze._off_result(_Estimates(0.0), product, None))  # ty: ignore[invalid-argument-type]
+    result = prefs.apply(result, trace_limit=trace_limit, ok_limit=prefs.DEFAULT_OK)
+    assert result.verdict == verdict
+
+
+def test_usda_branded_added_sugars_weighed_against_limits():
+    import asyncio
+
+    food = {
+        "fdcId": 1,
+        "description": "SOURDOUGH CRACKERS",
+        "brandOwner": "Kroger",
+        "dataType": "Branded",
+        "servingSize": 15,
+        "servingSizeUnit": "g",
+        "foodNutrients": [
+            {"nutrientName": "Total Sugars", "value": 6.67},
+            {"nutrientName": "Sugars, added", "value": 6.67},
+        ],
+    }
+    result = asyncio.run(analyze._fdc_result(_Estimates(0.0), "x", food, None, [], None))  # ty: ignore[invalid-argument-type]
+    result = prefs.apply(result, trace_limit=prefs.DEFAULT_LIMIT, ok_limit=prefs.DEFAULT_OK)
+    assert result.verdict == "avoid"
+    assert result.load is not None and result.load.grams == 1.5 and result.load.capped
+    assert [i.name for i in result.items] == ["Added sugars: 6.67 g per 100 g"]
