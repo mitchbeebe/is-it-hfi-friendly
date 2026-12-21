@@ -430,9 +430,7 @@ async def _pick(
     return chosen, others, is_food, is_brand, measured
 
 
-async def _estimate(ts: AsyncTypeSafeClient, food: str, which: list[Sugar], name_only: bool = False) -> list[Item]:
-    """Jev's estimates of sugars nothing measured. `name_only` is for a product known only by its name, with no
-    ingredient list or measured data to go on: a guess from a name can't say Avoid, so "likely" is Caution."""
+async def _estimate(ts: AsyncTypeSafeClient, food: str, which: list[Sugar]) -> list[Item]:
     if not which:
         return []
     r = await ts.system_one(
@@ -442,17 +440,7 @@ async def _estimate(ts: AsyncTypeSafeClient, food: str, which: list[Sugar], name
     items = []
     for s in which:
         p = r.nouls[s].noul
-        if p >= LIKELY and name_only:
-            items.append(
-                Item(
-                    name=s.capitalize(),
-                    status="caution",
-                    sugars=[s],
-                    basis="jev",
-                    reason=f"No ingredient list; likely from the product name alone ({p:.0%}). Check the label.",
-                )
-            )
-        elif p >= LIKELY:
+        if p >= LIKELY:
             items.append(
                 Item(
                     name=s.capitalize(),
@@ -732,7 +720,7 @@ async def _fdc_result(
 ) -> Result:
     """`portions` are a whole food's household measures, offered when it has no ingredient list."""
     if chosen is None and local is None:
-        items = await _estimate(ts, query, list(SUGAR_ORDER), name_only=True)
+        items = await _estimate(ts, query, list(SUGAR_ORDER))
         if not items:
             # "OK" shouldn't rest on a guess alone.
             items = [
@@ -793,8 +781,7 @@ async def _fdc_result(
             # Sorbitol is mostly added to prepared foods. The whole foods that have it (apples, pears, stone
             # fruits) have far more fructose, so its amount wouldn't change the verdict.
             unmeasured.remove("sorbitol")
-        # A branded product without its ingredient list is known only by its name.
-        items += await _estimate(ts, name, unmeasured, name_only=not generic)
+        items += await _estimate(ts, name, unmeasured)
         items += unidentified_sugars(nutrients, local, measured, items, fdc_id)
         if generic:
             notes.append(
@@ -948,22 +935,26 @@ async def _off_result(
                 "Those were judged by the AI model."
             )
     else:
-        items = await _estimate(ts, p.name + (f" ({p.brand})" if p.brand else ""), list(SUGAR_ORDER), name_only=True)
-        # A name says little about what's added: "sourdough crackers" can list cane sugar. So "OK" can't rest on it.
-        items.insert(
-            0,
-            Item(
-                name="No ingredient list",
-                status="caution",
-                basis="jev",
-                reason="Judged from the product name alone, which can't rule out added sugars. Check the label.",
-            ),
-        )
+        # Judged like a USDA product without its ingredient list: the label's total sugars count as measured,
+        # and the AI estimates the rest. Without a sugar figure, nothing confirms it's OK, so it's Caution at best.
+        # Rounded as USDA stores it; Open Food Facts converts from the serving, so it has "6.66666666666667".
+        nutrients = {"Total Sugars": round(p.sugars_100g, 2)} if p.sugars_100g is not None else {}
+        items, measured = measured_sugars(nutrients, None)
+        if serving is not None:
+            # The serving line already says what the label's total sugars are under.
+            items = [i for i in items if not i.name.startswith("Total sugars: 0 g")]
+        name = p.name + (f" ({p.brand})" if p.brand else "")
+        items += await _estimate(ts, name, [s for s in SUGAR_ORDER if s not in measured])
+        items += unidentified_sugars(nutrients, None, measured, items)
+        items = [i.model_copy(update={"basis": "off", "url": p.url}) if i.basis == "fdc" else i for i in items]
         # The other notes are about the ingredient list, which this product doesn't have.
         notes = [
             (
-                "Open Food Facts has this product but no ingredient list, so this is an estimate from its name. "
-                "Check the label."
+                "Open Food Facts has this product but no ingredient list, so this is judged from its nutrition "
+                "label and name. Check the ingredients on the package."
+                if p.sugars_100g is not None
+                else "Open Food Facts has this product but no ingredient list or sugar figure, so this is an "
+                "estimate from its name. Check the label."
             )
         ]
     return summarize(

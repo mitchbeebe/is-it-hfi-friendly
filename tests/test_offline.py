@@ -996,9 +996,9 @@ def test_label_sections_become_headings():
 
 
 class _Estimates:
-    """Stands in for TypeSafe: every sugar has probability `p`."""
+    """Stands in for TypeSafe: every sugar it's asked about has probability `p`."""
 
-    def __init__(self, p=0.9):
+    def __init__(self, p: float):
         self.p = p
 
     async def system_one(self, state, questions):
@@ -1007,18 +1007,32 @@ class _Estimates:
         return SimpleNamespace(nouls={k: SimpleNamespace(noul=self.p) for k in questions})
 
 
-@pytest.mark.parametrize("p", [0.9, 0.0])
-def test_product_without_ingredients_is_always_caution(p):
+@pytest.mark.parametrize(
+    ("sugars_100g", "p", "verdict"),
+    [
+        # Name only: the AI can say Avoid, but nothing can confirm OK.
+        (None, 0.9, "avoid"),
+        (None, 0.0, "caution"),
+        # The label shows sugar but not which kinds (Kroger sourdough crackers: 1 g a serving, all added).
+        (6.67, 0.9, "avoid"),
+        (6.67, 0.0, "caution"),
+        # 0 g sugars rules out fructose and sucrose; sorbitol, which isn't counted in sugars, is the AI's call.
+        (0.0, 0.0, "ok"),
+        (0.0, 0.9, "avoid"),
+    ],
+)
+def test_off_product_without_ingredients(sugars_100g, p, verdict):
     import asyncio
 
-    product = off.Product(code="0123456789012", name="Sourdough Crackers", brand="Acme")
+    product = off.Product(
+        code="0011110080332",
+        name="Sourdough Crackers Sea Salt",
+        brand="Kroger",
+        countries=["United States"],
+        serving_grams=15,
+        serving_size="5 crackers (15 g)",
+        sugars_100g=sugars_100g,
+    )
     result = asyncio.run(analyze._off_result(_Estimates(p), product, None))  # ty: ignore[invalid-argument-type]
-    assert result.verdict == "caution"
-    assert {i.status for i in result.items} == {"caution"}
-
-
-def test_estimates_alongside_measured_data_can_still_say_avoid():
-    import asyncio
-
-    items = asyncio.run(analyze._estimate(_Estimates(), "Apple", ["fructose"]))  # ty: ignore[invalid-argument-type]
-    assert items[0].status == "not_tolerated"
+    assert result.verdict == verdict
+    assert all(i.basis in ("off", "jev") for i in result.items)
