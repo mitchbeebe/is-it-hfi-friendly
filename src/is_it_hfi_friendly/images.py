@@ -1,4 +1,4 @@
-"""Fit a photo into what TypeSafe accepts: an upright PNG/JPEG, 280-1568 px per side."""
+"""Turn a photo into what Cloud Vision reads well at a small size: an upright JPEG, 280-1568 px per side."""
 
 import io
 

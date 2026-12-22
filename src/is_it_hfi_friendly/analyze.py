@@ -2,8 +2,8 @@
 
 Known sugar names are matched in code against the BU table. Measured sugars come from food composition
 tables (AFCD, CIQUAL, USDA), found by full-text search. TypeSafe's Jev model makes the judgments code
-can't: which search result is the food or ingredient, what an unmatched ingredient contains, estimates
-for unmeasured sugars, and reading label photos.
+can't: which search result is the food or ingredient, what an unmatched ingredient contains, and
+estimates for unmeasured sugars. Label photos are read by Google Cloud Vision (ocr.py), then judged as typed lists.
 """
 
 import asyncio
@@ -16,17 +16,16 @@ from collections.abc import Sequence
 from typing import Any
 
 import httpx
-from typesafe_sdk import AsyncTypeSafeClient, Choice, Image, Noul
+from typesafe_sdk import AsyncTypeSafeClient, Choice, Noul
 
-from . import afcd, foods, off, sugars
+from . import afcd, foods, ocr, off, sugars
 from . import ingredients as ing
 from .cache import Cache
 from .models import Alternative, Basis, Food, Item, Load, MeasuredMatch, OffMatch, Portion, Result, Serving, Verdict
-from .sugars import TABLE, Sugar, SugarEntry
+from .sugars import Sugar, SugarEntry
 
 FDC_SEARCH = "https://api.nal.usda.gov/fdc/v1/foods/search"
 FDC_FOOD = "https://api.nal.usda.gov/fdc/v1/food"
-IMAGES_HEADER = {"TypeSafe-Danger-Zone-Images": "true"}
 SUGAR_ORDER: list[Sugar] = ["fructose", "sucrose", "sorbitol"]
 STATUS_ORDER = ["not_tolerated", "caution", "tolerated"]
 GENERIC_TYPES = {"Foundation", "SR Legacy", "Survey (FNDDS)"}
@@ -1003,249 +1002,21 @@ async def _off_result(
 
 # ---------------------------------------------------------------- label photos
 
-# Common whole-food sources that aren't in the BU table: (label wording, sugars).
-LABEL_FOODS: list[tuple[str, list[Sugar]]] = [
-    ("apple, apple juice, or apple puree", ["fructose", "sorbitol"]),
-    ("pear or pear juice", ["fructose", "sorbitol"]),
-    ("grape or grape juice", ["fructose"]),
-    ("raisins", ["fructose"]),
-    ("dates", ["fructose", "sucrose"]),
-    ("figs", ["fructose"]),
-    ("prunes or plums", ["fructose", "sorbitol"]),
-    ("cherries", ["fructose", "sorbitol"]),
-    ("peaches or apricots", ["fructose", "sorbitol"]),
-    ("strawberries, raspberries, blueberries, or cranberries", ["fructose"]),
-    ("orange, lemon, or lime juice", ["fructose", "sucrose"]),
-    ("pineapple, mango, or banana", ["fructose", "sucrose"]),
-    ("tomato, tomato paste, or tomato concentrate", ["fructose"]),
-    ("onion or onion powder", ["fructose"]),
-    ("carrots", ["fructose", "sucrose"]),
-    ("peas", ["fructose", "sucrose"]),
-    ("sweet potatoes", ["fructose", "sucrose"]),
-    ("beets", ["sucrose"]),
-    ("chocolate", ["sucrose"]),
-]
-FOUND_MIN = 0.5
-# The measured food with the most sugar among the forms a label's wording covers, for weighing one in the
-# "2% or less" section. Others have no measured powder, which could have far more, so they aren't weighed.
-LABEL_MOST = {
-    "raisins": "Raisin",
-    "dates": "Date, dried",
-    "tomato, tomato paste, or tomato concentrate": "Tomato, sundried",
-    "onion or onion powder": "Onion, mature, brown skinned, peeled, fresh, fried, no added fat",
-    "chocolate": "Cocoa or chocolate powder, for beverages, with sugar",
-}
-SECTION_QUESTION = Noul(
-    instructions="Does the ingredient list in `label` have a statement such as 'contains 2% or less of', 'less than 2% "
-    "of the following' or '2% or less of each', giving a limit of 2% or lower?"
+NO_LIST = (
+    "Couldn't read the whole ingredient list in that photo, so it wasn't checked. Try a closer, well-lit shot that shows "
+    "all of the list, from the word “Ingredients” to its end, or type the list in."
 )
 
 
-def _section_question(names: str) -> Choice:
-    return Choice(
-        instructions=f"Where in the ingredient list in `label` is {names}, relative to the '2% or less' (or 'less than "
-        "2%') statement?",
-        criteria={
-            "after": "Only after the statement, among the ingredients it introduces.",
-            "before": "Before the statement, or both before and after it.",
-            "unsure": "It isn't in the list, or its place can't be read.",
-        },
-    )
-
-
-def _printed_names(e: SugarEntry) -> list[str]:
-    """How an entry might be printed on a label, e.g. "Castor/Caster Sugar" -> castor sugar, caster sugar."""
-    names = [n for n in e.names if "/" not in n and "(" not in n]
-    if "/" in e.name:
-        first, rest = e.name.split("/", 1)
-        names += [f"{first} {rest.split(' ', 1)[1]}", rest]
-    if "(" in e.name:
-        names.append(e.name.split(" (")[0])
-    return list(dict.fromkeys(n.lower() for n in names))[:5]
-
-
-COMMON_NAMES = {
-    "cane sugar",
-    "brown sugar",
-    "high fructose corn syrup",
-    "glucose syrup",
-    "corn syrup solids",
-    "sugar alcohol",
-}
-
-
-def _longer_names(entry: SugarEntry) -> list[str]:
-    """BU names that contain this entry's primary name, e.g. "cane sugar" for "sugar"."""
-    mine = sugars.norm(_printed_names(entry)[0])
-    longer = {
-        n
-        for e in TABLE
-        if e is not entry
-        for n in _printed_names(e)
-        if mine != sugars.norm(n) and mine in sugars.norm(n)
-    }
-    return sorted(longer, key=lambda n: (n not in COMMON_NAMES, len(n)))[:3]
-
-
-def _label_question(names: Sequence[str]) -> Noul:
-    return Noul(instructions=f"Is {' or '.join(repr(n) for n in names)} one of the ingredients listed in `label`?")
-
-
-def _overlap_question(name: str, longer: Sequence[str]) -> Choice:
-    """Jev handles "is X there?" well but not "X, unless only inside Y", so the distinction gets its own question."""
-    return Choice(
-        instructions=f"How does '{name}' appear in the ingredient list in `label`?",
-        criteria={
-            "own": f"'{name}' is listed as an ingredient by itself.",
-            "part_of_longer": f"'{name}' only appears as part of a longer ingredient name, such as "
-            + " or ".join(f"'{x}'" for x in longer)
-            + ".",
-            "absent": f"The words '{name}' don't appear in the ingredient list.",
-        },
-    )
-
-
-def _split_names(names: str) -> list[str]:
-    return [n for n in re.split(r",\s*(?:or\s+)?|\s+or\s+", names) if n]
-
-
-def _label_name(names: str) -> str:
-    """ "onion or onion powder" -> "Onion"."""
-    return names.split(",")[0].split(" or ")[0].capitalize()
-
-
-def _label_most(names: str) -> foods.Food:
-    return max((f for f in foods._all() if f.name == LABEL_MOST[names]), key=foods.load)
-
-
-def _food_question(names: str) -> Noul:
-    return Noul(
-        instructions=f"Does the ingredient list in `label` include {names}, in any form (fresh, dried, juice, "
-        "concentrate, puree or powder)?"
-    )
-
-
-def _catch_all(kind: str, known: Sequence[str]) -> Noul:
-    return Noul(instructions=f"Does the ingredient list in `label` include {kind} other than " + ", ".join(known) + "?")
-
-
-SUGAR_ALCOHOLS = ["sorbitol", "mannitol", "xylitol", "maltitol", "lactitol", "erythritol", "isomalt"]
-SYRUPS = sorted({n for e in TABLE for n in _printed_names(e) if "syrup" in n}, key=len)
-FRUITS = [n for names, _ in LABEL_FOODS[:13] for n in _split_names(names)]  # through tomato
-LABEL_CATCH_ALL: list[tuple[str, Noul]] = [
-    ("A fruit ingredient", _catch_all("a fruit, fruit juice, fruit puree, or dried fruit", FRUITS)),
-    ("A syrup", _catch_all("an ingredient with the word 'syrup' in its name", SYRUPS)),
-    ("A sugar alcohol", _catch_all("a sugar alcohol (an ingredient whose name ends in '-itol')", SUGAR_ALCOHOLS)),
-]
-
-
-async def check_image(ts: AsyncTypeSafeClient, data: bytes, avoid: Sequence[str] = ()) -> Result:
-    """`avoid` adds a question per term the person avoids, since Jev only reports what it's asked about."""
-    questions: dict[str, Noul | Choice] = {
-        "has_ingredients": Noul(instructions="Does `label` show a food product's ingredient list?"),
-        "legible": Noul(instructions="Is the ingredient text in `label` sharp and readable?"),
-        "has_panel": Noul(instructions="Does `label` show a Nutrition Facts panel?"),
-        "two_percent": SECTION_QUESTION,
-        "zero_sugar": Noul(instructions="Does the Nutrition Facts panel in `label` show Total Sugars of 0 g?"),
-    }
-    for i, e in enumerate(TABLE):
-        if e.status == "tolerated":
-            continue  # can't change the verdict
-        questions[f"bu{i}"] = _label_question(_printed_names(e))
-        if longer := _longer_names(e):
-            questions[f"bu{i}_alone"] = _overlap_question(_printed_names(e)[0], longer)
-    for i, (names, _) in enumerate(LABEL_FOODS):
-        questions[f"food{i}"] = _food_question(names)
-    for i, (_, q) in enumerate(LABEL_CATCH_ALL):
-        questions[f"other{i}"] = q
-    for i, term in enumerate(avoid):
-        questions[f"avoid{i}"] = Noul(
-            instructions=f"Is '{term}' one of the ingredients listed in `label`, or part of an ingredient's name?"
-        )
-
-    r = await ts.system_one(state={"label": Image(data)}, questions=questions, extra_headers=IMAGES_HEADER)
-    yes = {k: a.noul >= FOUND_MIN for k, a in r.nouls.items()}
-    for k, a in r.choices.items():
-        yes[k.removesuffix("_alone")] &= a.choice == "own"
-
-    if not yes["has_ingredients"]:
-        if yes["has_panel"]:
-            note = "Sugar alcohols such as sorbitol aren't counted in Total Sugars."
-            if yes["zero_sugar"]:
-                return summarize(
-                    [],
-                    verdict="caution",
-                    notes=[
-                        "The Nutrition Facts panel shows 0 g total sugars, but there's no ingredient list in the photo.",
-                        note,
-                        "Take a photo of the ingredient list to be sure.",
-                    ],
-                )
-            return summarize(
-                [],
-                verdict="caution",
-                notes=[
-                    "This photo shows a Nutrition Facts panel but no ingredient list.",
-                    "Take a photo of the ingredient list to see which sugars are in it.",
-                ],
-            )
-        raise NotAFood(
-            "Couldn't find an ingredient list in that photo. Try a closer, well-lit shot of the ingredients."
-        )
-
-    # Which of the ingredients with a known most are in the "2% or less" section. Only a sure answer counts,
-    # since it can turn Avoid into OK.
-    ask = {f"bu{i}": repr(_printed_names(e)[0]) for i, e in enumerate(TABLE) if e.max_grams and yes.get(f"bu{i}")}
-    ask |= {f"food{i}": names for i, (names, _) in enumerate(LABEL_FOODS) if names in LABEL_MOST and yes[f"food{i}"]}
-    minor: set[str] = set()
-    if ask and r.nouls["two_percent"].noul >= SAFE_MIN and r.nouls["legible"].noul >= FOUND_MIN:
-        places = await ts.system_one(
-            state={"label": Image(data)},
-            questions={k: _section_question(names) for k, names in ask.items()},
-            extra_headers=IMAGES_HEADER,
-        )
-        minor = {k for k, a in places.choices.items() if a.probabilities.get("after", 0) >= SAFE_MIN}
-
-    def part(name: str) -> ing.Ingredient:
-        return ing.Ingredient(name, 0.02, 'in the "2% or less" part')
-
-    items = [
-        _bounded_item(e, part(e.name.split(" (")[0]), None).model_copy(update={"basis": "label"})
-        if f"bu{i}" in minor
-        else _bu_item(e, e.name.split(" (")[0], basis="label")
-        for i, e in enumerate(TABLE)
-        if yes.get(f"bu{i}")
-    ]
-    items += [
-        Item(name=term, status="not_tolerated", basis="label", avoided_by=term, reason="Listed on the label.")
-        for i, term in enumerate(avoid)
-        if yes[f"avoid{i}"]
-    ]
-    items += [
-        _measured_item(part(_label_name(names)), _label_most(names))
-        if f"food{i}" in minor
-        else Item(
-            name=_label_name(names),
-            status="not_tolerated",
-            sugars=s,
-            basis="label",
-            reason=f"Listed on the label: {names}. Not in the BU table, but it naturally contains {' and '.join(s)}.",
-        )
-        for i, (names, s) in enumerate(LABEL_FOODS)
-        if yes[f"food{i}"]
-    ]
-    items += [
-        Item(
-            name=title,
-            status="caution",
-            basis="label",
-            reason=f"{title} on the label isn't in the BU table and may contain fructose, sucrose, or sorbitol.",
-        )
-        for i, (title, _) in enumerate(LABEL_CATCH_ALL)
-        if yes[f"other{i}"]
-    ]
-    notes = [] if yes["legible"] else ["The text in this photo is hard to read, so some ingredients may be missed."]
-    return summarize(items, notes=notes)
+async def check_image(ts: AsyncTypeSafeClient, http: httpx.AsyncClient, data: bytes, cache: Cache | None) -> Result:
+    """A label photo, judged like a typed list once its ingredient list is read. Without a whole list it's NotAFood:
+    a guess from the rest of the package could call something OK that isn't."""
+    try:
+        text = ocr.ingredient_list(await ocr.read(http, data))
+    except ocr.Unreadable as e:
+        log.info("Photo not checked: %s", e)
+        raise NotAFood(NO_LIST) from e
+    return summarize(await classify_ingredients(ts, text, cache), ingredients_text=text)
 
 
 # ---------------------------------------------------------------- verdict

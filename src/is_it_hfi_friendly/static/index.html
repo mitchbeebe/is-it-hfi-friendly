@@ -398,8 +398,8 @@
   <section class="card about">
     <h2>How it works</h2>
     <ol>
-      <li><b>Finding the food.</b> Names and barcodes are looked up in USDA and Open Food Facts. An AI model reads
-        photos.</li>
+      <li><b>Finding the food.</b> Names and barcodes are looked up in USDA and Open Food Facts. Google Cloud
+        Vision reads photos, which are sent to Google.</li>
       <li><b>Ingredients.</b> The Boston University HFI table rates sugars. An AI model matches other ingredients to
         measured foods, or judges them when nothing fits.</li>
       <li><b>Whole foods and dishes.</b> Plain foods use measured sugars from the Australian, French and USDA
@@ -981,6 +981,8 @@ async function checkPhoto(blob) {
   fd.append("image", blob, "label.jpg");
   for (const t of lists.allow) fd.append("allow", t);
   for (const t of lists.avoid) fd.append("avoid", t);
+  fd.append("trace_limit", traceLimit);
+  fd.append("ok_limit", okLimit);
   try {
     const result = await post("/api/check/image", { method: "POST", body: fd });
     if (id === runId) render(result);
