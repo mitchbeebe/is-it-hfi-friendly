@@ -1026,6 +1026,31 @@ LABEL_FOODS: list[tuple[str, list[Sugar]]] = [
     ("chocolate", ["sucrose"]),
 ]
 FOUND_MIN = 0.5
+# The measured food with the most sugar among the forms a label's wording covers, for weighing one in the
+# "2% or less" section. Others have no measured powder, which could have far more, so they aren't weighed.
+LABEL_MOST = {
+    "raisins": "Raisin",
+    "dates": "Date, dried",
+    "tomato, tomato paste, or tomato concentrate": "Tomato, sundried",
+    "onion or onion powder": "Onion, mature, brown skinned, peeled, fresh, fried, no added fat",
+    "chocolate": "Cocoa or chocolate powder, for beverages, with sugar",
+}
+SECTION_QUESTION = Noul(
+    instructions="Does the ingredient list in `label` have a statement such as 'contains 2% or less of', 'less than 2% "
+    "of the following' or '2% or less of each', giving a limit of 2% or lower?"
+)
+
+
+def _section_question(names: str) -> Choice:
+    return Choice(
+        instructions=f"Where in the ingredient list in `label` is {names}, relative to the '2% or less' (or 'less than "
+        "2%') statement?",
+        criteria={
+            "after": "Only after the statement, among the ingredients it introduces.",
+            "before": "Before the statement, or both before and after it.",
+            "unsure": "It isn't in the list, or its place can't be read.",
+        },
+    )
 
 
 def _printed_names(e: SugarEntry) -> list[str]:
@@ -1084,6 +1109,15 @@ def _split_names(names: str) -> list[str]:
     return [n for n in re.split(r",\s*(?:or\s+)?|\s+or\s+", names) if n]
 
 
+def _label_name(names: str) -> str:
+    """ "onion or onion powder" -> "Onion"."""
+    return names.split(",")[0].split(" or ")[0].capitalize()
+
+
+def _label_most(names: str) -> foods.Food:
+    return max((f for f in foods._all() if f.name == LABEL_MOST[names]), key=foods.load)
+
+
 def _food_question(names: str) -> Noul:
     return Noul(
         instructions=f"Does the ingredient list in `label` include {names}, in any form (fresh, dried, juice, "
@@ -1111,6 +1145,7 @@ async def check_image(ts: AsyncTypeSafeClient, data: bytes, avoid: Sequence[str]
         "has_ingredients": Noul(instructions="Does `label` show a food product's ingredient list?"),
         "legible": Noul(instructions="Is the ingredient text in `label` sharp and readable?"),
         "has_panel": Noul(instructions="Does `label` show a Nutrition Facts panel?"),
+        "two_percent": SECTION_QUESTION,
         "zero_sugar": Noul(instructions="Does the Nutrition Facts panel in `label` show Total Sugars of 0 g?"),
     }
     for i, e in enumerate(TABLE):
@@ -1158,15 +1193,39 @@ async def check_image(ts: AsyncTypeSafeClient, data: bytes, avoid: Sequence[str]
             "Couldn't find an ingredient list in that photo. Try a closer, well-lit shot of the ingredients."
         )
 
-    items = [_bu_item(e, e.name.split(" (")[0], basis="label") for i, e in enumerate(TABLE) if yes.get(f"bu{i}")]
+    # Which of the ingredients with a known most are in the "2% or less" section. Only a sure answer counts,
+    # since it can turn Avoid into OK.
+    ask = {f"bu{i}": repr(_printed_names(e)[0]) for i, e in enumerate(TABLE) if e.max_grams and yes.get(f"bu{i}")}
+    ask |= {f"food{i}": names for i, (names, _) in enumerate(LABEL_FOODS) if names in LABEL_MOST and yes[f"food{i}"]}
+    minor: set[str] = set()
+    if ask and r.nouls["two_percent"].noul >= SAFE_MIN and r.nouls["legible"].noul >= FOUND_MIN:
+        places = await ts.system_one(
+            state={"label": Image(data)},
+            questions={k: _section_question(names) for k, names in ask.items()},
+            extra_headers=IMAGES_HEADER,
+        )
+        minor = {k for k, a in places.choices.items() if a.probabilities.get("after", 0) >= SAFE_MIN}
+
+    def part(name: str) -> ing.Ingredient:
+        return ing.Ingredient(name, 0.02, 'in the "2% or less" part')
+
+    items = [
+        _bounded_item(e, part(e.name.split(" (")[0]), None).model_copy(update={"basis": "label"})
+        if f"bu{i}" in minor
+        else _bu_item(e, e.name.split(" (")[0], basis="label")
+        for i, e in enumerate(TABLE)
+        if yes.get(f"bu{i}")
+    ]
     items += [
         Item(name=term, status="not_tolerated", basis="label", avoided_by=term, reason="Listed on the label.")
         for i, term in enumerate(avoid)
         if yes[f"avoid{i}"]
     ]
     items += [
-        Item(
-            name=names.split(",")[0].split(" or ")[0].capitalize(),
+        _measured_item(part(_label_name(names)), _label_most(names))
+        if f"food{i}" in minor
+        else Item(
+            name=_label_name(names),
             status="not_tolerated",
             sugars=s,
             basis="label",
