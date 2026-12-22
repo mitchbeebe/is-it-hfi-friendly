@@ -5,7 +5,7 @@ import io
 import pytest
 from PIL import Image
 
-from is_it_hfi_friendly import analyze, foods, images, ingredients, off, prefs, sugars
+from is_it_hfi_friendly import analyze, foods, images, ingredients, ocr, off, prefs, sugars
 from is_it_hfi_friendly.models import Food, Item, Serving
 
 
@@ -315,13 +315,6 @@ def test_polydextrose_counts_at_its_most_free_sorbitol():
         analyze._bu_decide("fiber blend (polydextrose, sugar)", part),
     ):
         assert unweighed is not None and unweighed.grams is None
-
-
-def test_overlap_names():
-    by_name = {e.name: e for e in sugars.TABLE}
-    assert analyze._longer_names(by_name["Corn Syrup"])[:2] == ["corn syrup solids", "high fructose corn syrup"]
-    assert analyze._longer_names(by_name["High Fructose Corn Syrup (HFCS)"]) == []
-    assert analyze._printed_names(by_name["Castor/Caster Sugar"]) == ["caster sugar", "castor sugar"]
 
 
 def item(status, sugars_=()):
@@ -1160,50 +1153,6 @@ def test_ingredients_after_a_limited_one_keep_their_own_bound():
     assert prefs.most_load(label, label[2:]) == pytest.approx(10 / 3)
 
 
-class _Label:
-    """Stands in for TypeSafe reading a photo of a label that lists onion, at `place` with probability `p`."""
-
-    def __init__(self, place: str, p: float = 0.9, statement: float = 0.9):
-        self.place, self.p, self.statement = place, p, statement
-        self.requests = 0
-
-    async def system_one(self, state, questions, extra_headers=None):
-        from types import SimpleNamespace
-
-        self.requests += 1
-        onion = f"food{[n for n, _ in analyze.LABEL_FOODS].index('onion or onion powder')}"
-        yes = {"has_ingredients": 1.0, "legible": 1.0, "two_percent": self.statement, onion: 1.0}
-        nouls = {k: SimpleNamespace(noul=yes.get(k, 0.0)) for k, q in questions.items() if isinstance(q, analyze.Noul)}
-        choices = {
-            k: SimpleNamespace(choice=self.place, probabilities={self.place: self.p})
-            for k in questions
-            if k not in nouls
-        }
-        return SimpleNamespace(nouls=nouls, choices=choices)
-
-
-@pytest.mark.parametrize(
-    ("label", "verdict", "requests"),
-    [
-        (_Label("after"), "ok", 2),
-        (_Label("after", p=0.6), "avoid", 2),  # not sure enough
-        (_Label("before"), "avoid", 2),
-        (_Label("after", statement=0.1), "avoid", 1),  # no such statement
-    ],
-)
-def test_photo_weighs_what_is_in_the_two_percent_section(label, verdict, requests):
-    import asyncio
-
-    r = prefs.apply(asyncio.run(analyze.check_image(label, b"")), trace_limit=1.0)
-    assert (r.verdict, label.requests) == (verdict, requests)
-    if verdict == "ok":
-        assert "2% or less" in r.items[0].reason and r.load.grams == pytest.approx(0.084, abs=0.002)
-
-
-def test_photo_foods_have_a_measured_most():
-    assert all(foods.load(analyze._label_most(names)) > 0 for names in analyze.LABEL_MOST)
-
-
 def test_two_percent_statement_without_of():
     """Barcode 0072250013017, as Open Food Facts has it."""
     text = (
@@ -1214,3 +1163,120 @@ def test_two_percent_statement_without_of():
     parsed = ingredients.parse(text)
     assert (parsed[4].name, parsed[4].heading) == ("EXPELLER PRESSED CANOLA OIL", "2% OR LESS")
     assert [round(i.share, 3) for i in parsed] == [1.0, 0.5, 0.333, 0.25] + [0.02] * 12
+
+
+def label_photo(*lines, width=1000, height=1000, bend=0.0, sure=1.0):
+    """What Cloud Vision returns for a photo with these (x, y, text) lines, in 20 px print. Each line is a paragraph,
+    and a `bend` drops words by that much per px from the middle, as on a can."""
+    paragraphs = []
+    for x, y, text in lines:
+        found = []
+        for word in text.split():
+            left, right = x, x + 10 * len(word)
+            top = [y + bend * abs(e - width / 2) for e in (left, right)]
+            corners = [(left, top[0]), (right, top[1]), (right, top[1] + 20), (left, top[0] + 20)]
+            symbols = [{"text": c} for c in word]
+            symbols[-1]["property"] = {"detectedBreak": {"type": "SPACE"}}
+            box = {"vertices": [{"x": a, "y": b} for a, b in corners]}
+            found.append({"symbols": symbols, "boundingBox": box, "confidence": sure})
+            x = right + 8
+        paragraphs.append({"words": found})
+    return {"pages": [{"width": width, "height": height, "blocks": [{"paragraphs": paragraphs}]}]}
+
+
+LIST = [
+    (100, 100, "INGREDIENTS: WATER, SUGAR,"),
+    (100, 130, "SALT, CONTAINS 2% OR LESS"),
+    (100, 160, "OF: PAPRIKA, ONION."),
+]
+
+
+@pytest.mark.parametrize("bend", [0, 0.15])
+def test_photo_list_is_followed_down_its_column(bend):
+    # Vision reads across columns, so the nutrition facts come between the list's lines.
+    facts = [(600, 100, "Total Fat 8g"), (600, 130, "Sodium 5%"), (600, 160, "Protein 3g")]
+    lines = [line for pair in zip(LIST, facts, strict=True) for line in pair]
+    text = ocr.ingredient_list(label_photo(*lines, (100, 220, "CONTAINS: MILK."), bend=bend))
+    assert text == "WATER, SUGAR, SALT, CONTAINS 2% OR LESS OF: PAPRIKA, ONION."
+    assert [(i.name, i.share) for i in ingredients.parse(text)][2:] == [
+        ("SALT", pytest.approx(1 / 3)),
+        ("PAPRIKA", 0.02),
+        ("ONION", 0.02),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        # A claim isn't the heading.
+        ([(100, 40, "NO ARTIFICIAL INGREDIENTS"), *LIST[:1], (100, 130, "SALT.")], "WATER, SUGAR, SALT."),
+        # Centered under a heading of its own.
+        ([(300, 100, "INGREDIENTS:"), (100, 130, "WATER, SUGAR, SALT, ONION, GARLIC,"), (250, 160, "OIL.")], None),
+        # No heading, as on many sodas.
+        ([(100, 100, "CARBONATED WATER, SUGAR,"), (100, 130, "CAFFEINE.")], "CARBONATED WATER, SUGAR, CAFFEINE."),
+        # No period, but nothing under it.
+        ([(100, 100, "INGREDIENTS: WATER, SALT")], "WATER, SALT"),
+        ([(100, 100, "INGREDIENTS: WATER, SALT"), (100, 130, "DISTRIBUTED BY ACME FOODS")], "WATER, SALT"),
+        ([(100, 100, "INGREDIENTS: WATER, SALT."), (100, 130, "ACME SOUP COMPANY, CAMDEN")], "WATER, SALT."),
+    ],
+)
+def test_photo_list_start_and_end(lines, expected):
+    text = ocr.ingredient_list(label_photo(*lines))
+    assert text == (expected or "WATER, SUGAR, SALT, ONION, GARLIC, OIL.")
+
+
+@pytest.mark.parametrize(
+    ("photo", "why"),
+    [
+        (label_photo(), "no list"),
+        (label_photo((100, 100, "Total Sugars 0g"), (100, 130, "Honey Oat Bread")), "no list"),  # not from its name
+        (label_photo(*LIST[:2], height=160), "no end"),  # the photo stops before the list does
+        (label_photo(*LIST, (440, 130, "HONEY,"), (520, 130, "X"), sure=0.3), "unsure"),
+        (label_photo((100, 100, "INGREDIENTS: CHEESE (MILK, SALT, HONEY.")), "brackets"),
+        (label_photo((100, 100, "INGREDIENTS: CHEESE MILK, SALT), HONEY.")), "brackets"),
+        (label_photo((0, 100, "INGREDIENTS: WATER,"), (0, 130, "SALT, SUGAR.")), "cut off"),
+    ],
+)
+def test_photo_without_a_whole_list_is_refused(photo, why):
+    with pytest.raises(ocr.Unreadable, match=why):
+        ocr.ingredient_list(photo)
+
+
+def test_photo_words_skipped_inside_the_list_are_noticed():
+    photo = label_photo(*LIST)
+    page = ocr._turned(ocr.words(photo), 0)
+    listed = [w for w in page if w.text != "SALT,"]
+    assert [w.text for w in ocr._skipped(listed, [], page)] == ["SALT,"]
+
+
+def check_photo(annotation, monkeypatch, status=200):
+    import asyncio
+
+    import httpx
+
+    def vision(request):
+        assert request.headers["X-Goog-Api-Key"] == "test-key" and "test-key" not in str(request.url)
+        return httpx.Response(status, json={"responses": [{"fullTextAnnotation": annotation}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(vision)) as http:
+            return await analyze.check_image(None, http, b"photo", None)
+
+    monkeypatch.setenv("GOOGLE_VISION_API_KEY", "test-key")
+    return asyncio.run(run())
+
+
+def test_photo_is_judged_like_the_same_list_typed(monkeypatch):
+    photo = label_photo((100, 100, "INGREDIENTS: WATER, SALT,"), (100, 130, "2% OR LESS: PAPRIKA."))
+    r = check_photo(photo, monkeypatch)
+    assert r.ingredients_text == "WATER, SALT, 2% OR LESS: PAPRIKA."
+    assert [(i.name, i.share) for i in r.items][-1] == ("PAPRIKA", 0.02)
+    assert prefs.apply(r, trace_limit=1.0).verdict == "ok"
+    assert prefs.apply(r, avoid=["paprika"], trace_limit=1.0).verdict == "avoid"
+
+
+def test_photo_without_a_list_isnt_judged(monkeypatch):
+    with pytest.raises(analyze.NotAFood, match="wasn't checked"):
+        check_photo(label_photo((100, 100, "Honey Wheat Bread")), monkeypatch)
+    with pytest.raises(ocr.Unavailable):
+        check_photo({}, monkeypatch, status=429)

@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typesafe_sdk import AsyncTypeSafeClient, TypeSafeBadRequestError, TypeSafeError
 
-from . import analyze, foods, images, prefs, sugars
+from . import analyze, foods, images, ocr, prefs, sugars
 from .cache import Cache
 from .models import Result
 from .ratelimit import RateLimiter
@@ -36,6 +36,7 @@ RESULT_VERSION = hashlib.sha256(
             "off.py",
             "sugars.py",
             "ingredients.py",
+            "ocr.py",
             "models.py",
             "data/afcd.json",
             "data/foods.json",
@@ -133,6 +134,8 @@ async def check_image(
     image: Annotated[UploadFile, File()],
     allow: Annotated[list[str] | None, Form()] = None,
     avoid: Annotated[list[str] | None, Form()] = None,
+    trace_limit: Annotated[float, Form(ge=0, le=20)] = prefs.DEFAULT_LIMIT,
+    ok_limit: Annotated[float, Form(ge=0, le=20)] = prefs.DEFAULT_OK,
 ) -> Result:
     data = await image.read(MAX_IMAGE_BYTES + 1)
     if len(data) > MAX_IMAGE_BYTES:
@@ -142,16 +145,14 @@ async def check_image(
     except images.BadImage as e:
         raise HTTPException(415, str(e))
 
-    # Avoided terms become questions about the photo, so they're part of the cache key.
-    avoid_terms = list(prefs.terms(avoid or []).values())
     cache: Cache = app.state.cache
-    key = hashlib.sha256(data).hexdigest() + "|" + "|".join(sorted(prefs.key(t) for t in avoid_terms))
+    key = hashlib.sha256(data).hexdigest()
     if (hit := cache.get(f"image:{RESULT_VERSION}", key, RESULT_TTL)) is not None:
         result = Result.model_validate(hit)
     else:
-        result = await _run(analyze.check_image(app.state.ts, data, avoid_terms))
+        result = await _run(analyze.check_image(app.state.ts, app.state.http, data, cache))
         cache.set(f"image:{RESULT_VERSION}", key, result.model_dump(mode="json"))
-    return prefs.apply(result, allow or [], avoid_terms)
+    return prefs.apply(result, allow or [], avoid or [], trace_limit=trace_limit, ok_limit=ok_limit)
 
 
 @app.get("/api/sugars")
@@ -165,8 +166,13 @@ async def _run(coro) -> Result:
         return await coro
     except analyze.NotAFood as e:
         raise HTTPException(422, str(e))
+    except ocr.Unavailable:
+        log.exception("Photo request failed")
+        raise HTTPException(
+            503, "Photos can't be read right now. Type the ingredient list or scan the barcode instead."
+        )
     except TypeSafeBadRequestError:
-        raise HTTPException(422, "Couldn't use that input. If it's a photo, try a larger, clearer JPEG or PNG.")
+        raise HTTPException(422, "Couldn't use that input.")
     except TypeSafeError as e:
         log.exception("TypeSafe request failed")
         raise HTTPException(502, f"The classifier couldn't process that request ({e.__class__.__name__}).")

@@ -19,8 +19,7 @@ rating.
   covers "Broccoli, raw", but "tomato" doesn't cover "Tomato soup"). A BU table sugar is allowed only by one of its own
   names, so "corn" never allows "corn syrup". Adding a sugar BU marks not tolerated shows a warning.
 - **Ingredients you avoid** (e.g. natural flavors). Anything matching makes the result "Avoid", even when BU rates it as
-  tolerated. Matching errs toward flagging: any ingredient or food whose name contains the term, BU sugars included. For
-  photos, each avoided term becomes an extra question about the label.
+  tolerated. Matching errs toward flagging: any ingredient or food whose name contains the term, BU sugars included.
 
 - **Small amounts.** A food is judged by the measured fructose load (fructose + half of sucrose + sorbitol, using the
   top of each range) in a serving: the label's, an amount you pick for a whole food ("Judged per 1 clove"), or else 100
@@ -48,7 +47,7 @@ uv run is-it-hfi-friendly            # http://localhost:8000
 uv run fastapi dev src/is_it_hfi_friendly/app.py
 ```
 
-`.env` must define `TYPESAFE_API_KEY` and `FOODDATA_CENTRAL_API_KEY`. `uv run fastapi dev` also works (with auto-reload),
+`.env` must define `TYPESAFE_API_KEY` and `FOODDATA_CENTRAL_API_KEY`, and `GOOGLE_VISION_API_KEY` for photos. `uv run fastapi dev` also works (with auto-reload),
 via `[tool.fastapi]` in `pyproject.toml`.
 
 **Cost controls**
@@ -56,7 +55,8 @@ via `[tool.fastapi]` in `pyproject.toml`.
 - Results are cached for 7 days in SQLite (`.cache.sqlite3`, or set `IS_IT_HFI_FRIENDLY_CACHE`), keyed by the normalized text or
   the photo's hash. Jev's rating for each ingredient is cached for 90 days, so new products reuse ratings for "salt",
   "sugar", "natural flavors" and so on. Your lists are applied after the cache, so changing them never re-runs a check.
-- Photo checks skip sugars BU rates simply "Tolerated", since they can't change the verdict (108 questions per photo).
+- Each photo is one Cloud Vision request. The first 1,000 a month are free (the project still needs a billing account),
+  so a quota of about 30 a day in the Google Cloud console keeps it free. Past the quota, photo checks say to type the list.
 - Each IP gets 30 checks a minute and 300 a day (`LIMITS` in `app.py`), in memory. Behind Tailscale Funnel or another
   local proxy, uvicorn takes the client address from `X-Forwarded-For`. Requests made directly to localhost all share
   127.0.0.1.
@@ -211,18 +211,22 @@ the page footer. Products are queried per request. Open Food Facts rate-limits p
 pick from up to 5 search results that have ingredients, then fetches only that product. If Open Food Facts is
 unreachable, name searches fall back to the USDA result.
 
-**Photos**: resized to fit TypeSafe's image limits (`images.py`). Then one request asks Jev about the label: whether each BU
-sugar name BU doesn't fully tolerate appears, plus common fruits and vegetables and catch-alls for other fruit, syrups, and sugar alcohols. Where one
-name is part of another (corn syrup / high fructose corn syrup), a follow-up Choice in the same request checks whether the
-shorter name is listed on its own. When the label has a "2% or less" statement, a second request asks whether onion,
-tomato, raisins, dates, chocolate or polydextrose is only listed after it. One that surely is gets weighed at 2% of the
-form with the most measured sugar; the others have no measured powder, so they aren't weighed.
+**Photos**: shrunk (`images.py`), then read by [Google Cloud Vision](https://cloud.google.com/vision/docs/ocr) in one
+request. Vision returns everything on the package, sometimes with columns mixed together, so `ocr.py` rebuilds the
+ingredient list from where each word is: it starts at "Ingredients:" (or "Carbonated water", since sodas often have no
+heading) and follows the lines below in the same column and print size, up to an allergen or company statement, a
+period, or blank space. That text is then checked exactly like a typed list.
+
+A list has to be read whole, since a missing ingredient could turn Avoid into OK. The photo isn't judged, and the app
+asks for a better one, when there's no list, its end isn't in view, words inside it were skipped, it runs off the
+photo's edge, a bracket has no pair, or Vision is unsure of more than 8% of its words. Nothing is guessed from the product's name or the rest
+of the package.
 
 ## Deploy (Fly.io)
 
 ```sh
 fly apps create is-it-hfi-friendly
-fly secrets import < .env      # TYPESAFE_API_KEY, FOODDATA_CENTRAL_API_KEY
+fly secrets import < .env      # TYPESAFE_API_KEY, FOODDATA_CENTRAL_API_KEY, GOOGLE_VISION_API_KEY
 fly deploy --ha=false
 ```
 
@@ -254,6 +258,7 @@ src/is_it_hfi_friendly/
   sugars.py       the BU table and name matching
   ingredients.py  ingredient-list parsing
   images.py       photo normalization
+  ocr.py          Cloud Vision, and finding the ingredient list in what it reads
   models.py       response schema
   static/index.html  the whole UI (no build step)
 tests/            offline tests: uv run pytest
@@ -261,8 +266,8 @@ tests/            offline tests: uv run pytest
 
 ## Notes and limits
 
-- TypeSafe image support is marked "dreamer-ready" (preview). It worked on the printed labels and Open Food Facts photos I
-  tested, but blurry or curved text can cause misses. The app warns when the text looks hard to read.
+- Photos that are blurry, or curve so far that part of the list is out of sight, are refused when the app can tell. A
+  misread word is judged as whatever it looks like, so check the ingredient list shown with the result.
 - Generic foods in FoodData Central have no ingredient list, and Survey (FNDDS) foods no per-sugar breakdown, so a
   dish is judged by USDA's typical recipe and a plain food partly by estimate. Recipes and packaged versions vary.
 - HFI tolerance depends on the amount. When USDA reports under 1 g per 100 g, the app says so but still reports the
