@@ -1096,3 +1096,121 @@ def test_usda_branded_added_sugars_weighed_against_limits():
     assert result.verdict == "avoid"
     assert result.load is not None and result.load.grams == 1.5 and result.load.capped
     assert [i.name for i in result.items] == ["Added sugars: 6.67 g per 100 g"]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "WATER, CONTAINS 2% OR LESS OF: SALT, PAPRIKA",
+        "WATER CONTAINS 2% OR LESS OF: SALT, PAPRIKA",  # no comma before it
+        "WATER, CONTAINS 2% OR LESS OF EACH OF THE FOLLOWING SALT, PAPRIKA",
+        "WATER, CONTAINS 2% OR LESS OF THE FOLLOWING INGREDIENTS: SALT, PAPRIKA",
+        "WATER, CONTAINS 2% OR LESS OF ONE OR MORE OF THE FOLLOWING: SALT, PAPRIKA",
+        "WATER. CONTAINS LESS THAN 2 PERCENT OF: SALT, PAPRIKA",
+        "WATER, CONTAINS TWO PERCENT OR LESS OF SALT, PAPRIKA",
+        "WATER, CONTAINS LESS THAN 2%: SALT, PAPRIKA",
+        "WATER, 2 % or\nless: SALT, PAPRIKA",
+        "WATER. CONTAINS: 2% OR LESS OF SALT, PAPRIKA.",  # not an allergen statement
+        "WATER, EACH OF THE FOLLOWING IS LESS THAN 2%: SALT, PAPRIKA",
+        "WATER, CONTAINS 2% OR LESS OF THE FOLLOWING. SALT, PAPRIKA",
+        "WATER (CONTAINS 2% OR LESS OF: SALT, PAPRIKA)",
+        "WATER, [LESS THAN 2% OF: SALT, PAPRIKA]",
+        "WATER, contient moins de 2 % de : SALT, PAPRIKA",
+        "WATER, contiene 2% o menos de: SALT, PAPRIKA",
+    ],
+)
+def test_two_percent_statement_wordings(statement):
+    parsed = ingredients.parse(statement)
+    assert [(i.name, i.share) for i in parsed] == [("WATER", 1.0), ("SALT", 0.02), ("PAPRIKA", 0.02)]
+    assert parsed[1].heading and not parsed[0].heading and not parsed[2].heading
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Inside brackets it's about the bread, not the product or what follows.
+        (
+            "BREAD (FLOUR, CONTAINS 2% OR LESS OF: SALT), CHEESE",
+            [("BREAD (FLOUR, CONTAINS 2% OR LESS OF: SALT)", 1.0), ("CHEESE", 0.5)],
+        ),
+        ("WATER (CONTAINS 2% OR LESS OF: SALT), OIL", [("WATER", 1.0), ("SALT", 0.02), ("OIL", 1 / 3)]),
+        ("WATER, SALT (LESS THAN 2%), OIL", [("WATER", 1.0), ("SALT", 0.02), ("OIL", 1 / 3)]),
+        (
+            "VINEGAR, LESS THAN 1/10 OF 1% OF SODIUM BENZOATE, ONION",
+            [("VINEGAR", 1.0), ("SODIUM BENZOATE", 0.001), ("ONION", 1 / 3)],
+        ),
+        ("MILK (2% OR LESS FAT), SALT", [("MILK (2% OR LESS FAT)", 1.0), ("SALT", 0.5)]),
+        (
+            "FLOUR, 2% OR LESS OF: SALT, LEAVENING: SODA. FILLING: APPLES",
+            [("FLOUR", 1.0), ("SALT", 0.02), ("SODA", 0.02), ("APPLES", 0.25)],
+        ),
+    ],
+)
+def test_two_percent_limit_covers_only_its_section(text, expected):
+    assert [(i.name, pytest.approx(i.share)) for i in ingredients.parse(text)] == expected
+    assert not any(i.exact for i in ingredients.parse(text))
+
+
+def test_two_percent_statement_isnt_part_of_a_bracketed_name():
+    assert ingredients.split("BREAD (FLOUR, CONTAINS 2% OR LESS OF: SALT)") == ("BREAD", ["FLOUR", "SALT"])
+
+
+def test_ingredients_after_a_limited_one_keep_their_own_bound():
+    label = [on_label("A", 1), on_label("B", 2, share=0.001), on_label("C", 3, 10)]
+    assert prefs.most_load(label, label[2:]) == pytest.approx(10 / 3)
+
+
+class _Label:
+    """Stands in for TypeSafe reading a photo of a label that lists onion, at `place` with probability `p`."""
+
+    def __init__(self, place: str, p: float = 0.9, statement: float = 0.9):
+        self.place, self.p, self.statement = place, p, statement
+        self.requests = 0
+
+    async def system_one(self, state, questions, extra_headers=None):
+        from types import SimpleNamespace
+
+        self.requests += 1
+        onion = f"food{[n for n, _ in analyze.LABEL_FOODS].index('onion or onion powder')}"
+        yes = {"has_ingredients": 1.0, "legible": 1.0, "two_percent": self.statement, onion: 1.0}
+        nouls = {k: SimpleNamespace(noul=yes.get(k, 0.0)) for k, q in questions.items() if isinstance(q, analyze.Noul)}
+        choices = {
+            k: SimpleNamespace(choice=self.place, probabilities={self.place: self.p})
+            for k in questions
+            if k not in nouls
+        }
+        return SimpleNamespace(nouls=nouls, choices=choices)
+
+
+@pytest.mark.parametrize(
+    ("label", "verdict", "requests"),
+    [
+        (_Label("after"), "ok", 2),
+        (_Label("after", p=0.6), "avoid", 2),  # not sure enough
+        (_Label("before"), "avoid", 2),
+        (_Label("after", statement=0.1), "avoid", 1),  # no such statement
+    ],
+)
+def test_photo_weighs_what_is_in_the_two_percent_section(label, verdict, requests):
+    import asyncio
+
+    r = prefs.apply(asyncio.run(analyze.check_image(label, b"")), trace_limit=1.0)
+    assert (r.verdict, label.requests) == (verdict, requests)
+    if verdict == "ok":
+        assert "2% or less" in r.items[0].reason and r.load.grams == pytest.approx(0.084, abs=0.002)
+
+
+def test_photo_foods_have_a_measured_most():
+    assert all(foods.load(analyze._label_most(names)) > 0 for names in analyze.LABEL_MOST)
+
+
+def test_two_percent_statement_without_of():
+    """Barcode 0072250013017, as Open Food Facts has it."""
+    text = (
+        "WATER, MODIFIED WHEAT STARCH, WHEAT PROTEIN ISOLATE, YEAST, 2% OR LESS: EXPELLER PRESSED CANOLA OIL, MILLET, "
+        "CRACKED WHEAT, OAT FLAKES, SALT, FLAX SEEDS, SUNFLOWER SEEDS, VINEGAR, ENZYMES, GUAR GUM, CULTURED SUGAR, "
+        "FLAX SEED MEAL"
+    )
+    parsed = ingredients.parse(text)
+    assert (parsed[4].name, parsed[4].heading) == ("EXPELLER PRESSED CANOLA OIL", "2% OR LESS")
+    assert [round(i.share, 3) for i in parsed] == [1.0, 0.5, 0.333, 0.25] + [0.02] * 12

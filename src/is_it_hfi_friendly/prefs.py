@@ -96,6 +96,8 @@ def most_load(label: Sequence[Item], counted: Sequence[Item]) -> float:
     if not on_label or len(set(caps.values())) > 1:
         return alone
     start, cap = next(iter(caps.items()), (len(label), 1.0))
+    if any(i.share is not None and i.share > cap for i in label[start:]):
+        return alone  # the section ends before the label does, or the limit is one ingredient's own
     prefix = list(itertools.accumulate(loads))  # prefix[m - 1]: the first m together
 
     # Weights t[m] on "the first m in equal parts" (each 1/m), with sum of m * t[m] = 1, and the section's

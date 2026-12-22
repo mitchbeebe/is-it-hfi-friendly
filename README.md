@@ -110,7 +110,10 @@ one is checked in this order:
 Labels list ingredients by weight, most first, so the nth ingredient is at most 1/n of the product, anything after
 "contains 2% or less of" is at most 2%, and a declared percentage ("tomatoes 45%") is used as given. A measured
 ingredient counts at its amount per 100 g times that share: paprika in the 2% part adds at most 0.14 g fructose load
-per 100 g of the product. Values a table reports only as under a detection limit count as 0.
+per 100 g of the product. The statement is recognized in the ways labels word it ("less than 2% of each of the
+following", "2 percent or less:", "contient moins de 2 % de"), with or without punctuation around it. Inside an
+ingredient's brackets it's about that ingredient's own parts, and a new part of the product ("Filling:") ends it.
+Values a table reports only as under a detection limit count as 0.
 
 Those bounds can't all hold at once: for the 8th ingredient to be 1/8 of the product, so are the seven before it. Any
 shares that fall down the list and add up to 1 are a mix of "the first m ingredients in equal parts", so the product's
@@ -211,7 +214,9 @@ unreachable, name searches fall back to the USDA result.
 **Photos**: resized to fit TypeSafe's image limits (`images.py`). Then one request asks Jev about the label: whether each BU
 sugar name BU doesn't fully tolerate appears, plus common fruits and vegetables and catch-alls for other fruit, syrups, and sugar alcohols. Where one
 name is part of another (corn syrup / high fructose corn syrup), a follow-up Choice in the same request checks whether the
-shorter name is listed on its own.
+shorter name is listed on its own. When the label has a "2% or less" statement, a second request asks whether onion,
+tomato, raisins, dates, chocolate or polydextrose is only listed after it. One that surely is gets weighed at 2% of the
+form with the most measured sugar; the others have no measured powder, so they aren't weighed.
 
 ## Deploy (Fly.io)
 
