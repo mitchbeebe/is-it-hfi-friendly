@@ -30,7 +30,8 @@ _END = re.compile(
     r"|\bmay\s+contain\b|\ballerg(?:ens?|y)\b|\bphenylketonurics\b|\bcaffeine\s+content\b|\bnutrition\s+facts\b"
     r"|\b(?:distributed|dist\.?|manufactured|mfd\.?|produced|packed|made|prepared|certified\s+organic)\s+(?:by|for|in|on|under)\b"
     r"|\b(?:canned|bottled)\s+under\b|\bproduct\s+of\b|\bnet\s+(?:wt|weight|\d)|\bindividuals\s+with\b|\bkeep\s+(?:refrigerated|frozen)\b|\brefrigerate\s+after\b"
-    r"|\belaborado\s+(?:en|por|para)\b|\bproducto\s+de\b|\bbest\s+(?:by|before)\b|\bwww\.|©",
+    r"|\belaborado\s+(?:en|por|para)\b|\bproducto\s+de\b|\bbest\s+(?:by|before)\b|\bwww\.|©"
+    r"|(?<=\.)\s(?:[^\s,]+\s){1,6}?(?:company|llc|inc|corp)\b",  # "SALT. ACME FOODS LLC"
     re.IGNORECASE,
 )
 
@@ -258,6 +259,16 @@ def _start(text: str) -> int:
     return m.end() if m else 0
 
 
+def _balanced(text: str) -> bool:
+    """Whether every bracket has its pair. One missed ")" would put the rest of the list inside one ingredient."""
+    depth = 0
+    for c in text:
+        depth += (c in "([{") - (c in ")]}")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
 def _headers(found: list[Word]) -> list[Word]:
     """Where a list may start: "Ingredients:" when it's printed with a colon, else the bare word when it isn't part
     of a claim ("NO artificial ingredients"), else "Carbonated water", since sodas often have no heading."""
@@ -305,6 +316,8 @@ def ingredient_list(annotation: dict[str, Any]) -> str:
             problem = f"unsure of {[w.text for w in unsure]}"
         elif len(cut := [w for w in listed if w.source and _at_edge(w.source, width, height)]) > 1:
             problem = f"cut off at {[w.text for w in cut]}"
+        elif not _balanced(text):
+            problem = "unbalanced brackets"
         elif len(text) > len(best):
             best = text
     if not best:

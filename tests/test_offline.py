@@ -1217,6 +1217,7 @@ def test_photo_list_is_followed_down_its_column(bend):
         # No period, but nothing under it.
         ([(100, 100, "INGREDIENTS: WATER, SALT")], "WATER, SALT"),
         ([(100, 100, "INGREDIENTS: WATER, SALT"), (100, 130, "DISTRIBUTED BY ACME FOODS")], "WATER, SALT"),
+        ([(100, 100, "INGREDIENTS: WATER, SALT."), (100, 130, "ACME SOUP COMPANY, CAMDEN")], "WATER, SALT."),
     ],
 )
 def test_photo_list_start_and_end(lines, expected):
@@ -1231,6 +1232,8 @@ def test_photo_list_start_and_end(lines, expected):
         (label_photo((100, 100, "Total Sugars 0g"), (100, 130, "Honey Oat Bread")), "no list"),  # not from its name
         (label_photo(*LIST[:2], height=160), "no end"),  # the photo stops before the list does
         (label_photo(*LIST, (440, 130, "HONEY,"), (520, 130, "X"), sure=0.3), "unsure"),
+        (label_photo((100, 100, "INGREDIENTS: CHEESE (MILK, SALT, HONEY.")), "brackets"),
+        (label_photo((100, 100, "INGREDIENTS: CHEESE MILK, SALT), HONEY.")), "brackets"),
         (label_photo((0, 100, "INGREDIENTS: WATER,"), (0, 130, "SALT, SUGAR.")), "cut off"),
     ],
 )

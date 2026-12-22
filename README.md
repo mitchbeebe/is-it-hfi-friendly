@@ -219,7 +219,7 @@ period, or blank space. That text is then checked exactly like a typed list.
 
 A list has to be read whole, since a missing ingredient could turn Avoid into OK. The photo isn't judged, and the app
 asks for a better one, when there's no list, its end isn't in view, words inside it were skipped, it runs off the
-photo's edge, or Vision is unsure of more than 8% of its words. Nothing is guessed from the product's name or the rest
+photo's edge, a bracket has no pair, or Vision is unsure of more than 8% of its words. Nothing is guessed from the product's name or the rest
 of the package.
 
 ## Deploy (Fly.io)
